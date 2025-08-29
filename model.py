@@ -90,6 +90,27 @@ class MLP(nn.Module):
         x = self.c_proj(x)
         x = self.dropout(x)
         return x
+    
+class MoEGate(nn.Module):
+
+    def __init__(self, config):
+        super().__init__()
+        # self.c_fc = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        self.c_final = nn.Linear(config.n_embd, config.n_experts, bias=config.bias)
+        # self.gelu = nn.GELU()
+        self.moe_top_k = config.moe_top_k
+
+    def forward(self, x):
+        # x = self.c_fc(x)
+        # x = self.gelu(x)
+        x = self.c_final(x)
+        x = F.softmax(x, dim=-1)
+        # top-k mask
+        _, indices = torch.topk(x, self.moe_top_k, dim=-1)
+        mask = torch.zeros_like(x, dtype=torch.bool)
+        mask.scatter_(dim=-1, index=indices, value=True)
+        x = x.masked_fill(~mask, 0.0)  
+        return x
 
 class Block(nn.Module):
 
@@ -97,12 +118,26 @@ class Block(nn.Module):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
         self.attn = CausalSelfAttention(config)
+        
+        if config.moe:
+            self.mlp = nn.ModuleList([
+                MLP(config) for _ in range(config.n_experts)
+            ])
+            self.moe_gate = MoEGate(config)
+        else:
+            self.mlp = MLP(config)
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
-        self.mlp = MLP(config)
+
 
     def forward(self, x):
         x = x + self.attn(self.ln_1(x))
-        x = x + self.mlp(self.ln_2(x))
+        if hasattr(self, 'moe_gate'):
+            gate = self.moe_gate(x)
+            experts_out = torch.stack([self.mlp[i](self.ln_2(x)) for i in range(len(self.mlp))], dim=-1)
+            experts_reduced = torch.einsum('btde,bte->btd', experts_out, gate)
+            x = x + experts_reduced
+        else:  
+            x = x + self.mlp(self.ln_2(x))
         return x
 
 @dataclass
@@ -114,6 +149,9 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    moe: bool = False
+    n_experts: int = 16
+    moe_top_k: int = 2
 
 class GPT(nn.Module):
 
